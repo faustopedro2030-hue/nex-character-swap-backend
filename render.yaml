@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: nex-character-swap-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: NEX_ACCESS_PASSWORD
+        sync: false
+      - key: NEX_SESSION_SECRET
+        generateValue: true
+      - key: NEX_FRONTEND_ORIGIN
+        value: https://nexchatacterswap.netlify.app
