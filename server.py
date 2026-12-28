@@ -63,6 +63,11 @@ def bearer(request: Request) -> str | None:
 
 @app.middleware("http")
 async def private_api(request: Request, call_next):
+    # Browser CORS preflight requests never carry the Bearer token.
+    # They must reach CORSMiddleware first; otherwise the browser reports
+    # a misleading "Failed to fetch" before the authenticated request runs.
+    if request.method == "OPTIONS":
+        return await call_next(request)
     if request.url.path.startswith("/api/") and request.url.path not in {"/api/login", "/api/logout"}:
         if not valid_session(bearer(request)):
             return JSONResponse({"detail": "Esta web es privada. Inicia sesión para continuar."}, status_code=401)
