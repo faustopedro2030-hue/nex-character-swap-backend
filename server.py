@@ -25,11 +25,11 @@ if ORIGIN:
     ORIGINS.add(ORIGIN)
 
 app = FastAPI(title="NEX Character Swap API", version="12.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=sorted(ORIGINS),
-    allow_origin_regex=r"^https://[a-z0-9-]+\.netlify\.app$",
+# NEX uses explicit Bearer tokens, not browser cookies. Wildcard CORS is
+# therefore safe here and avoids stale Netlify subdomain/origin mismatches.
+app.add_middleware(CORSMiddleware, allow_origins=["*"],
     allow_credentials=False, allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-NEX-Job-Token"],
-    expose_headers=["Content-Disposition"], max_age=600)
+    allow_headers=["*"], expose_headers=["Content-Disposition"], max_age=600)
 
 JOBS: dict[str, dict[str, Any]] = {}
 LOCK = threading.Lock()
