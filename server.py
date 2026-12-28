@@ -27,9 +27,7 @@ if ORIGIN:
 app = FastAPI(title="NEX Character Swap API", version="12.0.0")
 # NEX uses explicit Bearer tokens, not browser cookies. Wildcard CORS is
 # therefore safe here and avoids stale Netlify subdomain/origin mismatches.
-app.add_middleware(CORSMiddleware, allow_origins=["*"],
-    allow_credentials=False, allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"], expose_headers=["Content-Disposition"], max_age=600)
+# CORS is applied as the outer ASGI wrapper at the end of this file.
 
 JOBS: dict[str, dict[str, Any]] = {}
 LOCK = threading.Lock()
@@ -297,3 +295,16 @@ async def download(job_id: str, x_nex_job_token: str | None = Header(default=Non
     if not output or not Path(output).is_file():
         raise HTTPException(404, "El vídeo todavía no está disponible.")
     return FileResponse(output, filename=f"NEX_{job_id[:12]}.mp4", media_type="video/mp4")
+
+
+# Apply CORS outside FastAPI's auth middleware. This ensures preflight OPTIONS
+# requests are answered before the private API middleware checks Bearer tokens.
+asgi_app = CORSMiddleware(
+    app,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
+    max_age=600,
+)
