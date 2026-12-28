@@ -11,7 +11,7 @@ API = "https://apis.viggle.ai/v1"
 ROOT = Path(os.getenv("NEX_WORK_DIR", "/tmp/nex-character-swap"))
 JOBS_DIR = ROOT / "jobs"
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
-PASSWORD = os.getenv("NEX_ACCESS_PASSWORD", "")
+PASSWORD = os.getenv("NEX_ACCESS_PASSWORD", "").strip()
 SESSION_SECRET = os.getenv("NEX_SESSION_SECRET", "")
 TTL = 7 * 24 * 3600
 MAX_VIDEO = 100 * 1024 * 1024
@@ -66,7 +66,9 @@ async def private_api(request: Request, call_next):
     # a misleading "Failed to fetch" before the authenticated request runs.
     if request.method == "OPTIONS":
         return await call_next(request)
-    if request.url.path.startswith("/api/") and request.url.path not in {"/api/login", "/api/logout"}:
+    # The login page can check harmless app metadata before it has a session.
+    public_paths = {"/api/login", "/api/logout", "/api/status"}
+    if request.url.path.startswith("/api/") and request.url.path not in public_paths:
         if not valid_session(bearer(request)):
             return JSONResponse({"detail": "Esta web es privada. Inicia sesión para continuar."}, status_code=401)
     return await call_next(request)
@@ -103,11 +105,19 @@ async def save_upload(file: UploadFile, dest: Path, allowed: set[str], limit: in
         dest.unlink(missing_ok=True)
         raise HTTPException(400, "El archivo está vacío.")
 
+def normalize_mode(mode: str) -> str:
+    # Keep the older frontend label "lite", but Viggle's API calls this "normal".
+    value = (mode or "").strip().lower()
+    return {"lite": "normal", "standard": "normal"}.get(value, value)
+
+
 def mode_limits(mode: str):
-    modes = {"lite": (4, 16, 2), "planner": (4, 16, 5), "agent": (5, 60, 10)}
-    if mode not in modes:
+    # Viggle Remake currently accepts normal/planner for 5–16 s and agent for 5–60 s.
+    modes = {"normal": (5, 16, 1), "planner": (5, 16, 5), "agent": (5, 60, 10)}
+    api_mode = normalize_mode(mode)
+    if api_mode not in modes:
         raise ValueError("Selecciona un modo válido.")
-    return modes[mode]
+    return modes[api_mode]
 
 def viggle_error(resp: requests.Response) -> str:
     try:
@@ -129,7 +139,7 @@ def worker(job_id: str, key: str, video: Path, image: Path, folder: Path, mode: 
         headers = {"Authorization": f"Bearer {key}"}
         with video.open("rb") as vf, image.open("rb") as im:
             resp = requests.post(API + "/videos", headers=headers,
-                data={"enhance_mode": mode, "watermark": "true" if watermark else "false"},
+                data={"enhance_mode": normalize_mode(mode), "watermark": "true" if watermark else "false"},
                 files={
                     "driving_video": (video.name, vf, mimetypes.guess_type(video.name)[0] or "video/mp4"),
                     "character_image": (image.name, im, mimetypes.guess_type(image.name)[0] or "image/jpeg")
@@ -149,27 +159,46 @@ def worker(job_id: str, key: str, video: Path, image: Path, folder: Path, mode: 
             raise RuntimeError("Viggle aceptó la solicitud, pero no devolvió un ID de trabajo.")
         charged = math.ceil(duration) * rate if duration else None
         note = f"Coste estimado: {charged} créditos." if charged else "Viggle calculará el coste según la duración."
-        set_job(job_id, status="processing", progress=13, message=f"Viggle aceptó el trabajo. {note}")
+        set_job(job_id, status="processing", progress=13, viggle_id=remote_id, message=f"Viggle aceptó el trabajo. {note}")
+        failures = 0
         for attempt in range(720):
             time.sleep(10)
-            poll = requests.get(f"{API}/videos/{remote_id}", headers=headers, timeout=(20, 90))
-            if not poll.ok:
-                raise RuntimeError(f"Error consultando Viggle (HTTP {poll.status_code}): {viggle_error(poll)}")
-            result = poll.json()
+            # A paid Viggle job may continue after a temporary polling failure.
+            try:
+                poll = requests.get(f"{API}/videos/{remote_id}", headers=headers, timeout=(20, 90))
+                if poll.status_code == 429 or poll.status_code >= 500:
+                    raise requests.HTTPError(f"HTTP {poll.status_code}")
+                if not poll.ok:
+                    raise RuntimeError(f"Error consultando Viggle (HTTP {poll.status_code}): {viggle_error(poll)} (ID {remote_id})")
+                result = poll.json()
+            except (requests.RequestException, ValueError) as exc:
+                failures += 1
+                if failures >= 30:
+                    raise RuntimeError(f"No se pudo consultar Viggle. El trabajo puede seguir allí con ID {remote_id}.") from exc
+                set_job(job_id, message="Conexión con Viggle interrumpida. Reintentando…")
+                continue
+            failures = 0
             state = str(result.get("status", "")).lower()
             if state == "ready":
                 url = result.get("video_url")
                 if not url:
                     raise RuntimeError("Viggle terminó, pero no devolvió el enlace del MP4.")
                 set_job(job_id, progress=92, message="Vídeo listo. Descargando el MP4…")
-                download = requests.get(url, stream=True, timeout=(30, 900))
-                download.raise_for_status()
-                size = 0
-                with output.open("wb") as out:
-                    for chunk in download.iter_content(1024 * 1024):
-                        if chunk:
-                            out.write(chunk)
-                            size += len(chunk)
+                for retry in range(3):
+                    try:
+                        download = requests.get(url, stream=True, timeout=(30, 900))
+                        download.raise_for_status()
+                        size = 0
+                        with output.open("wb") as out:
+                            for chunk in download.iter_content(1024 * 1024):
+                                if chunk:
+                                    out.write(chunk)
+                                    size += len(chunk)
+                        break
+                    except requests.RequestException as exc:
+                        if retry == 2:
+                            raise RuntimeError(f"No se pudo descargar el MP4. Recupéralo en Viggle antes de 24 h (ID {remote_id}).") from exc
+                        time.sleep(5)
                 if size < 1024:
                     raise RuntimeError("El archivo descargado no parece ser un MP4 válido.")
                 set_job(job_id, status="done", progress=100, message="Reemplazo terminado. Ya puedes descargar el MP4.", output=str(output))
@@ -223,7 +252,7 @@ async def login(request: Request):
     except Exception:
         body = {}
     supplied = body.get("password", "") if isinstance(body, dict) else ""
-    if not isinstance(supplied, str) or not secrets.compare_digest(supplied, PASSWORD):
+    if not isinstance(supplied, str) or not secrets.compare_digest(supplied.strip().encode("utf-8", "replace"), PASSWORD.encode("utf-8")):
         with LOGIN_LOCK:
             LOGIN_COUNTS[ip] = (count + 1, since)
         raise HTTPException(401, "Contraseña incorrecta.")
@@ -238,12 +267,12 @@ async def logout():
 @app.get("/api/status")
 async def status():
     return {
-        "app": "NEX Character Swap", "version": "12.0.0", "provider": "Viggle Remake API",
+        "app": "NEX Character Swap", "version": "12.1.0", "provider": "Viggle Remake API",
         "api_key_mode": "per-browser-session", "base_url": API,
         "modes": {
-            "lite": {"minimum_seconds": 4, "maximum_seconds": 16, "credits_per_second": 2},
-            "planner": {"minimum_seconds": 4, "maximum_seconds": 16, "credits_per_second": 5},
-            "agent": {"minimum_seconds": 5, "maximum_seconds": 60, "credits_per_second": 10}
+            "lite": {"enhance_mode": "normal", "minimum_seconds": 5, "maximum_seconds": 16, "credits_per_second": 1},
+            "planner": {"enhance_mode": "planner", "minimum_seconds": 5, "maximum_seconds": 16, "credits_per_second": 5},
+            "agent": {"enhance_mode": "agent", "minimum_seconds": 5, "maximum_seconds": 60, "credits_per_second": 10}
         },
         "limits": {"video_mb": 100, "image_mb": 20, "video_formats": ["MP4", "MOV", "WebM"]}
     }
@@ -299,7 +328,7 @@ async def download(job_id: str, x_nex_job_token: str | None = Header(default=Non
 
 # Apply CORS outside FastAPI's auth middleware. This ensures preflight OPTIONS
 # requests are answered before the private API middleware checks Bearer tokens.
-asgi_app = CORSMiddleware(
+app = asgi_app = CORSMiddleware(
     app,
     allow_origins=["*"],
     allow_credentials=False,
